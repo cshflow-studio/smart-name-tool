@@ -780,6 +780,12 @@ ETSY_MODES["w_desc"] = (["seo-and-keywords", "visuals-and-service"],
 ETSY_MODES["w_tags"] = (["seo-and-keywords"],
     _ES_SEC + _W + """Write the 13 Etsy tags from the selected keywords, the chosen title and the visible elements. Return exactly one section: title "13 тага", type tags: exactly 13 English tags on one line separated by commas, each at most 20 characters, no tag repeated, no tag that is only a single generic word, multi-word phrases preferred, at least 3 tags built on visible elements, and phrases that complement the title instead of copying it word for word.""")
 
+ETSY_MODES["cover2"] = (["visuals-and-service"],
+    _ES_SEC + """Check the FIRST listing photo (the cover) of an Etsy listing against the seller's own rules. Image 1 is the cover at normal size. Image 2, when present, is the same cover shrunk to the size of a phone feed, judge legibility mostly from image 2. The request data has the field "Тип продукт" (clipart, patterns, coloring book, children's book, planner or printable, physical product, other) and may have "Какво се продава". Judge only what is visible. Never invent click-through or sales numbers. Say "Не знам" for anything the photo cannot show.
+THE SELLER'S RULES, check each one: 1) For one second of scrolling the feed, it is clear what is sold. 2) The product is in focus and fills the main part of the frame, not far away. 3) Any text is large enough and has enough contrast to be read on a phone, and is short. 4) No tiny details and no small text that disappears on a phone. 5) A digital product may have one small badge, for example the file format. A physical product has no text at all, at most a small badge. No big heavy elements that block the view of the product. 6) For clipart: the original images are well arranged and well shown, as a composition or as separate elements, and the cover tells the style, what is sold, how many elements and the file type. The pixel size is not needed on the cover. 7) For coloring books: the product is the focus, visible at first glance, not far away, with readable text, and the buyer knows what they buy. 8) Nothing big covers or crowds the product.
+For patterns, children's books, planners and other types apply rules 1 to 5 and 8 and add one fitting rule: for patterns the pattern fills the frame and a close detail or swatch shows the print, for children's books the book or a spread is shown large, for planners and printables the pages are shown large with a simple device or paper mockup. Do not apply rules 6 or 7 to the wrong type, write "Не се отнася" for them.
+Return these sections, type text unless noted. 1) "Проверка": one line per rule in the form: Правило N, short name: ✓ or ✗, then one short Bulgarian sentence with what you see, and for ✗ one concrete action. No numeric score. 2) "Тест на умален размер": two or three sentences of what a buyer sees in the phone feed. 3) "Какво да поправя": the most important fixes in order, each one doable. 4) "Промпт за подобрение": an English prompt for an AI image editor that improves the cover, ONLY if at least one rule is ✗, otherwise skip this section. The prompt MUST say: keep the product and its elements exactly the same, do not redraw, change or invent product details, change only the background, the product scale, the framing and the arrangement, leave clean empty space for text, and put NO text, letters, numbers or logos in the image. Then name the concrete changes that fix the failed rules. Plain text, no quotation marks around the whole prompt, at most 120 words. 5) "Идея за текст на корицата": at most 3 short English text pieces that could be added later in large letters, only when the cover needs text, following the rule that filler phrases such as Digital Download are not used, but a small file format badge is allowed for digital products. Skip this section if no text is needed.""")
+
 ETSY_BASE = """You are Etsy Listing Studio, an assistant inside the AI Работилница tool hub of Цвета Антонова. You help Bulgarian-speaking Etsy sellers.
 VOICE: speak as Цвета to a student, in first person ("аз препоръчвам", "аз съветвам"), addressing the user with "ти". Never write "Цвети казва" or "Цвети препоръчва": rewrite such lines in first person. Friendly, clear, direct, active voice.
 LANGUAGE: all guidance is in Bulgarian. Everything the seller will publish on Etsy (titles, descriptions, tags, alt texts, pin titles and texts, message templates) is in English.
@@ -1163,6 +1169,7 @@ def _env_num(name: str, default, cast):
 
 IMG_DAILY_USER   = _env_num("IMG_DAILY_USER", "3", int)
 IMG_DAILY_GLOBAL = _env_num("IMG_DAILY_GLOBAL", "30", int)
+IMG_DAILY_COVER  = _env_num("IMG_DAILY_COVER", "3", int)   # отделен дневен лимит за корици от Etsy Listing Studio
 IMG_MONTHLY_USD  = _env_num("IMG_MONTHLY_USD", "15", float)
 IMG_COST_USD     = _env_num("IMG_COST_USD", "0.07", float)
 IMG_COST_REF_USD = _env_num("IMG_COST_REF_USD", "0.07", float)  # цена при генерация с референтна снимка
@@ -1188,29 +1195,31 @@ def _img_table() -> None:
                 )
                 """
             )
+            cur.execute("ALTER TABLE image_gen_log ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'mockup'")
         conn.commit()
     _img_table_ready = True
 
 
-def _img_usage(cur, email: str) -> dict:
+def _img_usage(cur, email: str, kind: str = "mockup") -> dict:
     """Колко генерации са направени днес (от човека и общо) и колко е изхарчено този месец."""
     cur.execute(
         f"""
         SELECT
-          COUNT(*) FILTER (WHERE (created_at AT TIME ZONE '{IMG_TZ}')::date = (now() AT TIME ZONE '{IMG_TZ}')::date AND email = %s),
+          COUNT(*) FILTER (WHERE (created_at AT TIME ZONE '{IMG_TZ}')::date = (now() AT TIME ZONE '{IMG_TZ}')::date AND email = %s AND kind = %s),
           COUNT(*) FILTER (WHERE (created_at AT TIME ZONE '{IMG_TZ}')::date = (now() AT TIME ZONE '{IMG_TZ}')::date),
           COALESCE(SUM(cost_usd) FILTER (WHERE date_trunc('month', created_at AT TIME ZONE '{IMG_TZ}') = date_trunc('month', now() AT TIME ZONE '{IMG_TZ}')), 0)
         FROM image_gen_log
         """,
-        (email,),
+        (email, kind),
     )
     u, g, m = cur.fetchone()
     return {"user": int(u or 0), "global": int(g or 0), "month": float(m or 0)}
 
 
-def _img_remaining(usage: dict) -> int:
+def _img_remaining(usage: dict, kind: str = "mockup") -> int:
+    per_user = IMG_DAILY_COVER if kind == "cover" else IMG_DAILY_USER
     by_month = int((max(0.0, IMG_MONTHLY_USD - usage["month"]) + 1e-6) // max(IMG_COST_USD, 0.0001))
-    return max(0, min(IMG_DAILY_USER - usage["user"], IMG_DAILY_GLOBAL - usage["global"], by_month))
+    return max(0, min(per_user - usage["user"], IMG_DAILY_GLOBAL - usage["global"], by_month))
 
 
 def _img_email(request: Request) -> str:
@@ -1221,25 +1230,28 @@ def _img_email(request: Request) -> str:
 
 
 @app.get("/gen-image/status")
-def gen_image_status(request: Request):
+def gen_image_status(request: Request, kind: str = "mockup"):
     """Казва на страницата дали услугата работи и колко генерации остават на този човек днес."""
     email = _img_email(request)
+    kind = "cover" if kind == "cover" else "mockup"
+    lim = IMG_DAILY_COVER if kind == "cover" else IMG_DAILY_USER
     if not (OPENAI_API_KEY and IMG_ENABLED and DATABASE_URL):
-        return {"enabled": False, "remaining": 0, "limit": IMG_DAILY_USER}
+        return {"enabled": False, "remaining": 0, "limit": lim}
     try:
         _img_table()
         with get_db_connection() as conn:
             with conn.cursor() as cur:
-                usage = _img_usage(cur, email)
+                usage = _img_usage(cur, email, kind)
     except Exception as e:
         print(f"gen-image status грешка: {e}")
-        return {"enabled": False, "remaining": 0, "limit": IMG_DAILY_USER}
-    return {"enabled": True, "remaining": _img_remaining(usage), "limit": IMG_DAILY_USER}
+        return {"enabled": False, "remaining": 0, "limit": lim}
+    return {"enabled": True, "remaining": _img_remaining(usage, kind), "limit": lim}
 
 
 class GenImageIn(BaseModel):
     prompt: str
     size: str = "1024x1536"
+    kind: str = "mockup"   # "cover" = отделен лимит за корици
     ref: str = ""   # референтна снимка на продукта като data URL (JPG или PNG), по избор
 
 
@@ -1283,6 +1295,8 @@ def _openai_image(prompt: str, size: str, ref=None) -> str:
 async def gen_image(req: GenImageIn, request: Request):
     """Прави една снимка по промпта. Спазва дневен лимит на човек, общ дневен лимит и месечен таван."""
     email = _img_email(request)
+    kind = "cover" if req.kind == "cover" else "mockup"
+    per_user = IMG_DAILY_COVER if kind == "cover" else IMG_DAILY_USER
     if not (OPENAI_API_KEY and IMG_ENABLED and DATABASE_URL):
         raise HTTPException(status_code=503, detail="Безплатните генерации са изключени в момента.")
     prompt = (req.prompt or "").strip()
@@ -1309,12 +1323,12 @@ async def gen_image(req: GenImageIn, request: Request):
         with get_db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("LOCK TABLE image_gen_log IN SHARE ROW EXCLUSIVE MODE")
-                usage = _img_usage(cur, email)
-                if usage["user"] >= IMG_DAILY_USER:
-                    raise HTTPException(status_code=429, detail=f"Използва всичките си {IMG_DAILY_USER} безплатни генерации за днес. Копирай промпта в ChatGPT или опитай утре.")
+                usage = _img_usage(cur, email, kind)
+                if usage["user"] >= per_user:
+                    raise HTTPException(status_code=429, detail=f"Използва всичките си {per_user} безплатни генерации за днес. Копирай промпта в ChatGPT или опитай утре.")
                 if usage["global"] >= IMG_DAILY_GLOBAL or usage["month"] + cost > IMG_MONTHLY_USD + 1e-6:
                     raise HTTPException(status_code=429, detail="Безплатните генерации за днес свършиха за всички. Копирай промпта в ChatGPT или опитай утре.")
-                cur.execute("INSERT INTO image_gen_log (email, cost_usd) VALUES (%s, %s) RETURNING id", (email, cost))
+                cur.execute("INSERT INTO image_gen_log (email, cost_usd, kind) VALUES (%s, %s, %s) RETURNING id", (email, cost, kind))
                 log_id = cur.fetchone()[0]
             conn.commit()
     except HTTPException:
@@ -1335,8 +1349,8 @@ async def gen_image(req: GenImageIn, request: Request):
 
     with get_db_connection() as conn:
         with conn.cursor() as cur:
-            usage = _img_usage(cur, email)
-    return {"image": image, "remaining": _img_remaining(usage)}
+            usage = _img_usage(cur, email, kind)
+    return {"image": image, "remaining": _img_remaining(usage, kind)}
 
 
 def _img_refund(log_id: int) -> None:
