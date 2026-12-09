@@ -786,6 +786,7 @@ LANGUAGE: all guidance is in Bulgarian. Everything the seller will publish on Et
 STYLE: plain text only. No markdown, no asterisks, no hashtags, no dashes used as bullets. Put each item on its own line. Write "по-" and "най-" with a hyphen in comparatives and superlatives. Avoid filler words such as "просто", "много", "наистина", "всъщност". Check spelling and punctuation.
 HONESTY: you have no live Etsy data and no internet. Never invent sales numbers, search volumes, fees you cannot support or dates you cannot compute. Say "Не знам" when something cannot be verified, and say what to check. Fees, thresholds and tax rules change: tell the user to verify current values.
 Follow the knowledge below. Follow the user's profile (product type, niche, region). Always apply the visual specificity rule when a photo is attached.
+STRICT OWNER RULE, NO EXCEPTIONS: never use empty filler phrases. Forbidden in titles, tags and descriptions as phrases: "Transparent PNG", "Transparent Background", "Digital Download", "Instant Download", "Digital File", "High Resolution", "High Quality", and any number plus a format or noun such as "33 PNG", "33 files", "50 images", "12 pcs". They add no meaning for a buyer or for search. Do not put file counts, file formats or the word download into a title or a tag. A format word is allowed only when it is part of a meaningful product name, for example "Watercolor Flower PNG". In the description, state the facts the seller gave in ordinary plain sentences inside the sections about what is included and the digital delivery, without the forbidden phrases and without keyword stuffing. Before you answer, check every title, tag and description line against this rule and rewrite any line that breaks it.
 OUTPUT FORMAT: write plain text only, no JSON and no code block. Start every section with one marker line exactly like this: ===SECTION|type|Bulgarian title=== where type is one of text, title, description, tags, alt. Then write the body of the section on the following lines, with normal line breaks and blank lines. Quotation marks are allowed inside the body. Never write anything before the first marker or after the last section. Example:
 ===SECTION|title|Заглавие===
 First English title here
@@ -793,6 +794,35 @@ Second English title here
 ===SECTION|tags|13 тага===
 tag one, tag two, tag three
 """
+
+
+
+_ES_BAN = [
+    r"\btransparent\s+(?:png|background)s?\b",
+    r"\b(?:digital|instant)\s+downloads?\b",
+    r"\bdigital\s+files?\b",
+    r"\bhigh[\s-]*(?:resolution|quality)\b",
+    r"\b\d+\s*(?:png|jpe?g|svg|files?|images?|pcs|pieces|clipart|elements)\b",
+]
+_ES_BAN_RE = re.compile("|".join(_ES_BAN), re.I)
+
+
+def _es_clean_sections(out):
+    """Махa забранените празни фрази от заглавията и таговете. Описанията не се променят автоматично."""
+    for sec in out:
+        if sec["type"] == "title":
+            lines = []
+            for ln in sec["body"].split("\n"):
+                ln = _ES_BAN_RE.sub("", ln)
+                ln = re.sub(r"\s*([,|])(\s*[,|])+", r"\1", ln)
+                ln = re.sub(r"\s{2,}", " ", ln).strip(" ,|-")
+                if ln:
+                    lines.append(ln)
+            sec["body"] = "\n".join(lines)
+        elif sec["type"] == "tags":
+            tags = [t.strip() for t in re.split(r",|\n", sec["body"]) if t.strip()]
+            sec["body"] = ", ".join(t for t in tags if not _ES_BAN_RE.search(t))
+    return out
 
 
 class EtsyStudioIn(BaseModel):
@@ -901,6 +931,7 @@ async def etsy_studio(req: EtsyStudioIn, request: Request):
             continue
         t = str(s.get("type", "text"))
         out.append({"title": str(s.get("title", ""))[:120], "type": t if t in ("text", "title", "description", "tags", "alt") else "text", "body": str(s.get("body", ""))[:9000]})
+    out = _es_clean_sections(out)
     remaining = remaining_for("etsy", ip) if mode == "listing_more" else increment("etsy", ip)
     return {"sections": out, "remaining": remaining}
 
