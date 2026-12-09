@@ -599,7 +599,7 @@ def _pa_json(text: str):
     text = (text or "").strip()
     text = re.sub(r"^```(?:json)?\s*", "", text).strip()
     text = re.sub(r"```\s*$", "", text).strip()
-    dec = json.JSONDecoder()
+    dec = json.JSONDecoder(strict=False)
     start = text.find("{")
     if start >= 0:
         try:
@@ -728,7 +728,9 @@ ETSY_COVER_CRITERIA = [
 _ES_SEC = "Return sections as objects with keys in this order: title (Bulgarian), type, body. "
 ETSY_MODES = {
     "listing": (["seo-and-keywords", "visuals-and-service", "pricing"],
-        _ES_SEC + """Return exactly these sections in this order. 1) title "Какво виждам на снимката", type text: list every visible element (flower types, named colors, illustration style, animals, symbols, materials) in Bulgarian, each with the English search word in brackets; if no photo is attached say so and base this on the user's description. 2) title "Заглавие", type title: TWO English title variants, one per line, 70 to 120 characters each, following the title formula, with no subjective words. 3) title "Описание", type description: English, first 160 characters carry the main long-tail phrase, 6 to 8 blocks, plain text with blank lines between blocks. 4) title "Атрибути и параметри", type text: Bulgarian labels with English values. 5) title "Поводи и празници", type text: only real ones. 6) title "Alt текстове", type alt: 5 to 7 English lines of 80 to 125 characters, a different key phrase on each. 7) title "13 тага", type tags: exactly 13 English tags on one line separated by commas, each at most 20 characters, no repetition of the title phrase, at least 3 tags with visible elements. 8) title "Видео кадри", type text: 4 to 6 shots in Bulgarian. 9) title "Цена и доставка", type text: Bulgarian, fair markup with shipping charged separately unless the product is a light digital or small high-margin one. 10) title "Промоция", type text: Bulgarian, one bundle, one favorites or abandoned cart idea. 11) title "Следващи стъпки", type text: Bulgarian, 1 to 3 actions, then one short mindset sentence. 12) Only when the shop is new (profile says no active listings or the user says the shop is not opened yet) add title "Реферален линк", type text: the referral link https://etsy.me/3OB1tPK with the 40 free listings sentence."""),
+        _ES_SEC + """Return exactly these sections in this order and nothing else: the rest is written in a second step. 1) title "Какво виждам на снимката", type text: list every visible element (flower types, named colors, illustration style, animals, symbols, materials) in Bulgarian, each with the English search word in brackets; if no photo is attached say so and base this on the user's description. 2) title "Заглавие", type title: TWO English title variants, one per line, 70 to 120 characters each, following the title formula, with no subjective words. 3) title "Описание", type description: English, first 160 characters carry the main long-tail phrase, 6 to 8 blocks, plain text with blank lines between blocks. 4) title "Атрибути и параметри", type text: Bulgarian labels with English values. 5) title "Поводи и празници", type text: only real ones. 6) title "Alt текстове", type alt: 5 to 7 English lines of 80 to 125 characters, a different key phrase on each. 7) title "13 тага", type tags: exactly 13 English tags on one line separated by commas, each at most 20 characters, no repetition of the title phrase, at least 3 tags with visible elements. 8) Only when the shop is new (profile says no active listings or the user says the shop is not opened yet) add title "Реферален линк", type text: the referral link https://etsy.me/3OB1tPK with the 40 free listings sentence."""),
+    "listing_more": (["visuals-and-service", "pricing", "promotions-and-retention"],
+        _ES_SEC + """The previous_result holds the sections already written for this listing (title, description, tags, alt texts). Do not repeat them. Return exactly these sections in this order. 1) title "Видео кадри", type text: 4 to 6 shots in Bulgarian. 2) title "Цена и доставка", type text: Bulgarian, fair markup with shipping charged separately unless the product is a light digital or small high-margin one. 3) title "Промоция", type text: Bulgarian, one bundle, one favorites or abandoned cart idea. 4) title "Следващи стъпки", type text: Bulgarian, 1 to 3 actions, then one short mindset sentence."""),
     "refresh": (["seo-and-keywords", "visuals-and-service"],
         _ES_SEC + """The user pastes an existing listing that does not sell. Return: 1) "Какво не работи", type text, Bulgarian diagnosis against the rules. 2) "Ново заглавие", type title, two English variants of 70 to 120 characters. 3) "Нови първи 160 символа", type description, English. 4) "Нови 13 тага", type tags, exactly 13 English tags on one line separated by commas, each at most 20 characters. 5) "Атрибути за проверка", type text. 6) "Снимки и галерия", type text, Bulgarian. 7) "Промоция за 24 часа", type text. 8) "Следващи стъпки", type text."""),
     "niche": (["niches-2026", "seo-and-keywords", "copyright-and-trademark"],
@@ -783,7 +785,7 @@ def _es_json(text: str):
     text = (text or "").strip()
     text = re.sub(r"^```(?:json)?\s*", "", text).strip()
     text = re.sub(r"```\s*$", "", text).strip()
-    dec = json.JSONDecoder()
+    dec = json.JSONDecoder(strict=False)
     start = text.find("{")
     if start >= 0:
         try:
@@ -819,8 +821,9 @@ async def etsy_studio(req: EtsyStudioIn, request: Request):
     if len(req.images_b64) > 6 or sum(len(i) for i in req.images_b64) > 6 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Снимките са твърде големи. Качи до 6 по-малки снимки.")
     payload = {"mode": mode, "today": str(date.today()), "profile": req.profile, "fields": req.fields, "notes": req.notes}
-    if refine:
+    if req.previous:
         payload["previous_result"] = req.previous
+    if refine:
         payload["change_request"] = req.change
     body_json = json.dumps(payload, ensure_ascii=False)
     if len(body_json) > 24000:
@@ -837,7 +840,7 @@ async def etsy_studio(req: EtsyStudioIn, request: Request):
     content.append({"type": "text", "text": user_msg})
 
     def _call():
-        return claude.messages.create(model=ETSY_MODEL, max_tokens=7000, system=system, messages=[{"role": "user", "content": content}])
+        return claude.messages.create(model=ETSY_MODEL, max_tokens=8000, system=system, messages=[{"role": "user", "content": content}])
 
     try:
         message = await asyncio.to_thread(_call)
@@ -856,7 +859,7 @@ async def etsy_studio(req: EtsyStudioIn, request: Request):
             continue
         t = str(s.get("type", "text"))
         out.append({"title": str(s.get("title", ""))[:120], "type": t if t in ("text", "title", "description", "tags", "alt") else "text", "body": str(s.get("body", ""))[:9000]})
-    remaining = increment("etsy", ip)
+    remaining = remaining_for("etsy", ip) if mode == "listing_more" else increment("etsy", ip)
     return {"sections": out, "remaining": remaining}
 
 
