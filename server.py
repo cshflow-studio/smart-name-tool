@@ -24,7 +24,7 @@ import anthropic
 import psycopg2
 import psycopg2.extras
 import replicate
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import hmac
@@ -1319,7 +1319,7 @@ def _fetch_prompts(where_sql: str = "", params: tuple = ()) -> list[dict]:
                 return []
             ids = tuple(p["id"] for p in prompts)
             cur.execute(
-                "SELECT id, prompt_id, ai_tool, image_data, rating "
+                "SELECT id, prompt_id, ai_tool, (image_data IS NOT NULL) AS has_image, rating "
                 "FROM prompt_results WHERE prompt_id = ANY(%s) "
                 "ORDER BY sort_order, id",
                 (list(ids),),
@@ -1327,7 +1327,9 @@ def _fetch_prompts(where_sql: str = "", params: tuple = ()) -> list[dict]:
             results_by_prompt: dict = {}
             for r in cur.fetchall():
                 results_by_prompt.setdefault(r["prompt_id"], []).append(
-                    {"id": r["id"], "ai_tool": r["ai_tool"], "image_data": r["image_data"], "rating": r["rating"]}
+                    {"id": r["id"], "ai_tool": r["ai_tool"], "has_image": bool(r["has_image"]),
+                     "image_url": f"/prompts/results/{r['id']}/image" if r["has_image"] else None,
+                     "rating": r["rating"]}
                 )
             for p in prompts:
                 p["results"] = results_by_prompt.get(p["id"], [])
@@ -1344,6 +1346,37 @@ def list_prompts(request: Request):
         return {"prompts": _fetch_prompts()}
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Грешка при четене на промптовете: {str(e)}")
+
+
+@app.get("/prompts/results/{result_id}/image")
+def get_prompt_result_image(result_id: int, request: Request, code: str = ""):
+    """Връща една снимка като файл. Кодът за достъп идва в header или в ?code=, защото <img> не праща header-и."""
+    if ACCESS_CODE and not (
+        hmac.compare_digest(request.headers.get("X-Access-Code", ""), ACCESS_CODE)
+        or hmac.compare_digest(code, ACCESS_CODE)
+    ):
+        raise HTTPException(status_code=401, detail="Невалиден код за достъп.")
+    if not DATABASE_URL:
+        raise HTTPException(status_code=503, detail="DATABASE_URL не е зададен.")
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT image_data FROM prompt_results WHERE id = %s", (result_id,))
+                row = cur.fetchone()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Грешка при четене на снимката: {str(e)}")
+    data = row[0] if row else None
+    if not data:
+        raise HTTPException(status_code=404, detail="Няма снимка.")
+    mime = "image/png"
+    if data.startswith("data:") and "," in data:
+        head, data = data.split(",", 1)
+        mime = head[5:].split(";")[0] or mime
+    try:
+        raw = base64.b64decode(data)
+    except Exception:
+        raise HTTPException(status_code=500, detail="Снимката е повредена.")
+    return Response(content=raw, media_type=mime, headers={"Cache-Control": "private, max-age=86400"})
 
 
 @app.post("/prompts")
