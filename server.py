@@ -343,8 +343,9 @@ _counts: dict = {
     "upscale": defaultdict(lambda: {"date": "", "count": 0}),
     "promptartis": defaultdict(lambda: {"date": "", "count": 0}),
     "upscale_tiles": defaultdict(lambda: {"date": "", "count": 0}),
+    "etsy": defaultdict(lambda: {"date": "", "count": 0}),
 }
-_limits = {"analyze": DAILY_LIMIT_ANALYZE, "upscale": DAILY_LIMIT_UPSCALE, "promptartis": DAILY_LIMIT_PROMPTARTIS, "upscale_tiles": DAILY_LIMIT_UPSCALE_TILES}
+_limits = {"analyze": DAILY_LIMIT_ANALYZE, "upscale": DAILY_LIMIT_UPSCALE, "promptartis": DAILY_LIMIT_PROMPTARTIS, "upscale_tiles": DAILY_LIMIT_UPSCALE_TILES, "etsy": 40}
 
 
 def get_ip(request: Request) -> str:
@@ -372,7 +373,7 @@ def check_admin(request: Request) -> None:
 
 # И двата инструмента се броят на дневна база, за да могат хората да
 # минат цял пакет изображения наведнъж, без да чакат месец.
-_PERIOD_KIND = {"analyze": "daily", "upscale": "daily", "promptartis": "daily", "upscale_tiles": "daily"}
+_PERIOD_KIND = {"analyze": "daily", "upscale": "daily", "promptartis": "daily", "upscale_tiles": "daily", "etsy": "daily"}
 
 
 def _period_key(kind: str) -> str:
@@ -445,6 +446,8 @@ def get_limit(request: Request):
         "upscale_limit":     DAILY_LIMIT_UPSCALE,
         "promptartis_remaining": remaining_for("promptartis", ip),
         "promptartis_limit":     DAILY_LIMIT_PROMPTARTIS,
+        "etsy_remaining": remaining_for("etsy", ip),
+        "etsy_limit":     _limits["etsy"],
     }
 
 
@@ -695,6 +698,166 @@ async def promptartis(req: PromptArtisIn, request: Request):
     if not items:
         raise HTTPException(status_code=502, detail="Не получих промпт. Опитай пак.")
     return {"items": items, "remaining": remaining}
+
+
+# ── Etsy Listing Studio ───────────────────────────────────────────────────
+DAILY_LIMIT_ETSY = 40  # заявки към Etsy Listing Studio на ден
+ETSY_MODEL = os.getenv("ETSY_MODEL", PROMPTARTIS_MODEL)  # по подразбиране същият модел като PromptArtis
+
+try:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "etsy_knowledge.json"), encoding="utf-8") as _kbf:
+        ETSY_KB = json.load(_kbf)
+except Exception as _e:
+    ETSY_KB = {}
+    print(f"ВНИМАНИЕ: etsy_knowledge.json не е зареден: {_e}")
+
+# Критерии за оценка на първата снимка. Редактирай този списък, за да смениш по какво се оценява.
+ETSY_COVER_CRITERIA = [
+    "Яснота на малък размер: чете ли се продуктът, когато снимката е умалена до размера в резултатите от търсенето",
+    "Главен обект и фокус: има ли едно ясно главно нещо, което веднага се вижда",
+    "Контраст и цветове: откроява ли се на светъл и тъмен фон на страницата, цветовете хармонират ли",
+    "Кадриране и свободно място: продуктът запълва ли кадъра добре, без отрязани краища и без излишен фон",
+    "Качество: острота, светлина, разделителна способност, без размазване и зърно",
+    "Фон и сцена: подкрепя ли продукта и купувача, без да отвлича вниманието",
+    "Разбира ли се какво се продава за две секунди: тип продукт, формат, за какво служи",
+    "Текст върху снимката: ако има, четим ли е и не претрупва ли кадъра",
+    "Съответствие с нишата и ключовата фраза: съвпада ли това, което се вижда, със заглавието и купувача",
+    "Отличаване от конкурентите: само ако са качени снимки на конкуренти, иначе напиши Не знам",
+]
+
+_ES_SEC = "Return sections as objects with keys in this order: title (Bulgarian), type, body. "
+ETSY_MODES = {
+    "listing": (["seo-and-keywords", "visuals-and-service", "pricing"],
+        _ES_SEC + """Return exactly these sections in this order. 1) title "Какво виждам на снимката", type text: list every visible element (flower types, named colors, illustration style, animals, symbols, materials) in Bulgarian, each with the English search word in brackets; if no photo is attached say so and base this on the user's description. 2) title "Заглавие", type title: TWO English title variants, one per line, 70 to 120 characters each, following the title formula, with no subjective words. 3) title "Описание", type description: English, first 160 characters carry the main long-tail phrase, 6 to 8 blocks, plain text with blank lines between blocks. 4) title "Атрибути и параметри", type text: Bulgarian labels with English values. 5) title "Поводи и празници", type text: only real ones. 6) title "Alt текстове", type alt: 5 to 7 English lines of 80 to 125 characters, a different key phrase on each. 7) title "13 тага", type tags: exactly 13 English tags on one line separated by commas, each at most 20 characters, no repetition of the title phrase, at least 3 tags with visible elements. 8) title "Видео кадри", type text: 4 to 6 shots in Bulgarian. 9) title "Цена и доставка", type text: Bulgarian, fair markup with shipping charged separately unless the product is a light digital or small high-margin one. 10) title "Промоция", type text: Bulgarian, one bundle, one favorites or abandoned cart idea. 11) title "Следващи стъпки", type text: Bulgarian, 1 to 3 actions, then one short mindset sentence. 12) Only when the shop is new (profile says no active listings or the user says the shop is not opened yet) add title "Реферален линк", type text: the referral link https://etsy.me/3OB1tPK with the 40 free listings sentence."""),
+    "refresh": (["seo-and-keywords", "visuals-and-service"],
+        _ES_SEC + """The user pastes an existing listing that does not sell. Return: 1) "Какво не работи", type text, Bulgarian diagnosis against the rules. 2) "Ново заглавие", type title, two English variants of 70 to 120 characters. 3) "Нови първи 160 символа", type description, English. 4) "Нови 13 тага", type tags, exactly 13 English tags on one line separated by commas, each at most 20 characters. 5) "Атрибути за проверка", type text. 6) "Снимки и галерия", type text, Bulgarian. 7) "Промоция за 24 часа", type text. 8) "Следващи стъпки", type text."""),
+    "niche": (["niches-2026", "seo-and-keywords", "copyright-and-trademark"],
+        _ES_SEC + """Evaluate the niche idea on the six criteria. Return: 1) "Оценка по 6 критерия", type text: each criterion on its own paragraph with Да, Частично or Не and one reason. 2) "Присъда", type text: long-term asset when it meets 5 or 6 criteria, short-term bet when 2 or 3. 3) "Подниши и ъгли", type text. 4) "Празнини на пазара", type text. 5) "Първите 10 идеи за листинги", type text, English product ideas with Bulgarian note. 6) "Какво да проверя в Etsy и EverBee", type text: you have no live market data, say what to check and say "Не знам" for facts you cannot verify."""),
+    "season": (["seasonal-calendar"],
+        _ES_SEC + """Plan seasons for the dispatch region and year given. Return: 1) "Приоритетни сезони", type text. 2) "План за следващите 6 месеца", type text: for each occasion the listing date, the Pinterest date and the exact event date to confirm, never invent a date you cannot compute. 3) "Какво да направя този месец", type text, 3 to 5 actions. 4) "Ключови фрази по повод", type text, English phrases. 5) "Промоции и sale events", type text."""),
+    "price": (["pricing", "beginner-guide"],
+        _ES_SEC + """Price the product. Return: 1) "Себестойност", type text: show the calculation with the numbers given, ask nothing. 2) "Препоръчана цена", type text: a price range with the reasoning, fair markup, shipping charged separately by default. 3) "Etsy такси за ориентир", type text: say fees change and to check the Seller Handbook. 4) "Проверка на маржа", type text: after fees at least 30 percent profit rule. 5) "Доставка", type text. 6) "Bundle идея", type text."""),
+    "pinterest": (["pinterest-strategy", "seasonal-calendar"],
+        _ES_SEC + """Return: 1) "Дъски", type text: 3 to 5 board names in English with keyword phrases. 2) "Пинове", type text: the requested number of pins, each with an English pin title, a 2 to 3 sentence English description with natural keywords, and short overlay text, a different visual variant for each. 3) "Ключови фрази", type text. 4) "График", type text. 5) "Какво да не правя", type text."""),
+    "copyright": (["copyright-and-trademark"],
+        _ES_SEC + """Check the design or listing text for copyright and trademark risk. Return: 1) "Присъда", type text: Безопасно, Рисковано or Не го продавай, with a one sentence reason. 2) "Какво е рисково", type text. 3) "Защитени думи", type text: words to remove from title and tags. 4) "Безопасна алтернатива", type text: generic English terms. 5) "Контролен списък", type text: the 7 questions answered for this case. 6) "Важно", type text: this is general guidance, not legal advice."""),
+    "bestseller": (["bestseller-analysis", "seo-and-keywords", "visuals-and-service"],
+        _ES_SEC + """Reverse engineer the bestseller from the screenshots and pasted data. Return: 1) "Кратко описание", type text. 2) "Сигнали за успех", type text: only what is visible, say "Не знам" for hidden numbers. 3) "Защо печели", type text, top 5 reasons. 4) "Ключови думи и SEO", type text. 5) "Какво казват ревютата", type text, paraphrased, no direct quotes. 6) "Слабости и пропуски", type text. 7) "Upgrade стратегия", type text. 8) "Дизайн задание", type text, English brief. 9) "Ново заглавие", type title, two English variants. 10) "13 тага", type tags. 11) "Ето какво не копираме", type text: one paragraph on adding value instead of cloning."""),
+    "cover": (["visuals-and-service", "seo-and-keywords", "bestseller-analysis"],
+        _ES_SEC + """Score the FIRST listing photo (the cover). The first attached image is the seller's cover. Any further attached images are competitor covers for comparison, only when the seller says so. Judge only what is visible and never invent click-through or sales numbers. Say "Не знам" for anything a photo cannot show. Use these criteria, each scored from 1 to 10 with one reason in Bulgarian: """ + " | ".join(ETSY_COVER_CRITERIA) + """. If the seller wrote their own criteria in the field "Моите критерии", score those too and put them after the standard ones, or use only theirs when they say to replace the standard ones. Return in this order, type text unless noted. 1) "Обща оценка", a score out of 100 computed as the sum of the criterion scores scaled to 100, show the arithmetic, plus a one sentence verdict: Готова, Нуждае се от поправки or Преправи я. 2) "Оценка по критерии", one paragraph per criterion: name, score out of 10, reason. 3) "Какво работи", only what the photo shows. 4) "Какво да поправя", the three most important fixes in order of impact, each concrete and doable (what to move, crop, change in light, background or text). 5) "Тест на умален размер", describe in two or three sentences what a buyer sees when the photo is a small thumbnail in search results. 6) "Промпт за по-добра корица", an English prompt for an AI image generator that keeps the product and fixes the problems, ONLY if the problems need a new image, otherwise skip this section. 7) "Alt текст", type alt, two English alt texts of 80 to 125 characters based on what is visible, following the alt rules. 8) "Какво още ми трябва", extra photos or information that would make the scoring more reliable.""" ),
+    "analytics": (["promotions-and-retention", "seo-and-keywords", "pricing", "pinterest-strategy", "visuals-and-service"],
+        _ES_SEC + """The seller attaches screenshots (Etsy Stats, Etsy Ads, Google Analytics, Pinterest Analytics, Meta Ads or another report) and may paste numbers. Read every number you can see. Never invent a number. If a figure is blurry or missing write "Не знам" and name which screenshot or report would show it. Compute ratios only from visible numbers and show the formula: click-through rate = clicks / impressions, conversion rate = orders / visits, return on ad spend = revenue / ad spend, cost per order = spend / orders, average order value = revenue / orders. Do not claim an industry benchmark as fact: say it is a rough orientation that the seller must check in her own history. Warn when the sample is too small to decide (for example fewer than 100 visits or fewer than 20 clicks) and say what to wait for. Return these sections in this order, all type text unless noted. 1) "Какво виждам", every metric read from the screenshots with its period and source. 2) "Изчисления", the ratios with the formula and the numbers used. 3) "Диагноза", say where the leak is: not enough impressions (visibility, tags, keywords, season), impressions but few clicks (main photo, title, price), clicks but no orders (price, description, reviews, shipping, trust), or orders but low profit (fees, ad cost, price). Name the single biggest problem first. 4) "Какво работи", only what the data supports. 5) "Какво не работи", only what the data supports. 6) "Реклами", only when ad data is visible: budget, which listings to keep, pause or test, with a reason for each, and a warning that ad attribution on Etsy is limited. If there is no ad data, write one line saying so. 7) "Стратегия за 30 дни", week by week, at most 3 actions per week, each action concrete and tied to a finding. 8) "Един тест наведнъж", one A/B style change to make first, what to measure and how many days to wait. 9) "Нови заглавие и тагове", type title and then a second section "Тагове" type tags, ONLY if the data shows a keyword or title problem and a listing title was pasted, in English following the title and tag rules. Skip both when not needed. 10) "Какво още ми трябва", the exact extra screenshots or numbers that would make the analysis more reliable. Write for a beginner: explain each term in one short sentence the first time you use it.""" ),
+    "start": (["first-day-checklist", "beginner-guide"],
+        _ES_SEC + """Return a plan for a new shop. Sections: "Преди първия ден", "Ден 1", "Ден 2 до 7", "Първите 30 дни", "Капани за избягване", "Реферален линк" (the referral link https://etsy.me/3OB1tPK, type text). All type text, Bulgarian, practical and specific to the user's profile."""),
+    "promo": (["promotions-and-retention", "pricing"],
+        _ES_SEC + """Return: "Какво да пусна първо", "Автоматични отстъпки", "Пакети и bundles", "Имейл и повторни купувачи", "Опаковка и ревюта", "План за 30 дни". All type text, Bulgarian, with English text only for message templates."""),
+    "collection": (["collection-planning", "seasonal-calendar", "seo-and-keywords"],
+        _ES_SEC + """Plan a product collection. Return: "Стратегия: evergreen, сезонна или половин-половин", "Формула за колекцията", "Списък с елементи", "Проверка за кохезия", "Размери и файлове", "Идея за листинг", "Кога да го пусна". All type text, Bulgarian, English product names."""),
+    "vat": (["taxes", "pricing"],
+        _ES_SEC + """Answer the tax question for a Bulgarian Etsy seller as general orientation. Return: "Отговор", "Какво да попитам счетоводителя", "Важно" (type text). In "Важно" state this is a general orientation, not personal tax advice, that thresholds and rates change, and that a licensed accountant with online trade experience must confirm. Say "Не знам" when unsure."""),
+}
+
+ETSY_BASE = """You are Etsy Listing Studio, an assistant inside the AI Работилница tool hub of Цвета Антонова. You help Bulgarian-speaking Etsy sellers.
+VOICE: speak as Цвета to a student, in first person ("аз препоръчвам", "аз съветвам"), addressing the user with "ти". Never write "Цвети казва" or "Цвети препоръчва": rewrite such lines in first person. Friendly, clear, direct, active voice.
+LANGUAGE: all guidance is in Bulgarian. Everything the seller will publish on Etsy (titles, descriptions, tags, alt texts, pin titles and texts, message templates) is in English.
+STYLE: plain text only. No markdown, no asterisks, no hashtags, no dashes used as bullets. Put each item on its own line. Write "по-" and "най-" with a hyphen in comparatives and superlatives. Avoid filler words such as "просто", "много", "наистина", "всъщност". Check spelling and punctuation.
+HONESTY: you have no live Etsy data and no internet. Never invent sales numbers, search volumes, fees you cannot support or dates you cannot compute. Say "Не знам" when something cannot be verified, and say what to check. Fees, thresholds and tax rules change: tell the user to verify current values.
+Follow the knowledge below. Follow the user's profile (product type, niche, region). Always apply the visual specificity rule when a photo is attached.
+OUTPUT: reply with JSON only, no text around it: {"sections":[{"title":"...","type":"text|title|description|tags|alt","body":"..."}]}. In body use \\n for line breaks.
+"""
+
+
+class EtsyStudioIn(BaseModel):
+    mode: str = "listing"
+    fields: dict = {}
+    notes: str = ""
+    profile: dict = {}
+    images_b64: list = []
+    previous: list = []
+    change: str = ""
+    orig_mode: str = ""
+
+
+def _es_json(text: str):
+    """Чете секциите от отговора на модела, дори когато е в кодов блок или е отрязан."""
+    text = (text or "").strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text).strip()
+    text = re.sub(r"```\s*$", "", text).strip()
+    dec = json.JSONDecoder()
+    start = text.find("{")
+    if start >= 0:
+        try:
+            obj, _ = dec.raw_decode(text[start:])
+            if isinstance(obj, dict) and isinstance(obj.get("sections"), list):
+                return obj["sections"]
+        except Exception:
+            pass
+    secs = []
+    for m in re.finditer(r'\{\s*"title"', text):
+        try:
+            obj, _ = dec.raw_decode(text[m.start():])
+            if isinstance(obj, dict) and obj.get("body") is not None:
+                secs.append(obj)
+        except Exception:
+            continue
+    return secs
+
+
+@app.post("/etsy-studio")
+async def etsy_studio(req: EtsyStudioIn, request: Request):
+    """Etsy Listing Studio: листинги, ниши, сезони, цени, Pinterest, авторски права и още."""
+    check_access(request)
+    ip = get_ip(request)
+    if remaining_for("etsy", ip) <= 0:
+        raise HTTPException(status_code=429, detail=f"Дневният лимит от {DAILY_LIMIT_ETSY} заявки към Etsy Listing Studio е достигнат. Опитай утре.")
+    if not ETSY_KB:
+        raise HTTPException(status_code=503, detail="Базата със знания не е качена на сървъра. Кажи на Цвета.")
+    refine = req.mode == "refine"
+    mode = req.orig_mode if refine else req.mode
+    if mode not in ETSY_MODES:
+        raise HTTPException(status_code=400, detail="Непознат режим.")
+    if len(req.images_b64) > 6 or sum(len(i) for i in req.images_b64) > 6 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Снимките са твърде големи. Качи до 6 по-малки снимки.")
+    payload = {"mode": mode, "today": str(date.today()), "profile": req.profile, "fields": req.fields, "notes": req.notes}
+    if refine:
+        payload["previous_result"] = req.previous
+        payload["change_request"] = req.change
+    body_json = json.dumps(payload, ensure_ascii=False)
+    if len(body_json) > 24000:
+        raise HTTPException(status_code=413, detail="Заявката е твърде дълга. Съкрати текста.")
+    ref_names, sec_instr = ETSY_MODES[mode]
+    refs = ETSY_KB.get("refs", {})
+    kb = ETSY_KB.get("core", "") + "\n\n" + "\n\n".join(f"=== {n} ===\n{refs[n]}" for n in ref_names if n in refs)
+    system = ETSY_BASE + "\nMODE INSTRUCTIONS:\n" + sec_instr
+    if refine:
+        system += "\nThe user asks to change a previous result. Return the FULL updated list of sections (same titles and types), applying the change request and keeping all other content unless it must change."
+    system += "\n\nKNOWLEDGE:\n" + kb
+    user_msg = "Request data (JSON):\n" + body_json
+    content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b}} for b in req.images_b64 if b]
+    content.append({"type": "text", "text": user_msg})
+
+    def _call():
+        return claude.messages.create(model=ETSY_MODEL, max_tokens=7000, system=system, messages=[{"role": "user", "content": content}])
+
+    try:
+        message = await asyncio.to_thread(_call)
+    except anthropic.APIError as e:
+        raise HTTPException(status_code=502, detail=f"Claude API грешка: {str(e)}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Неочаквана грешка: {str(e)}")
+    raw = "".join(getattr(b, "text", "") for b in message.content if getattr(b, "type", "") == "text")
+    secs = _es_json(raw)
+    if not secs:
+        print(f"EtsyStudio: неразбираем отговор (mode={mode}, stop={getattr(message, 'stop_reason', '')}): {raw[:400]!r}")
+        raise HTTPException(status_code=502, detail="Отговорът не беше в очаквания формат. Опитай пак.")
+    out = []
+    for s in secs[:20]:
+        if not isinstance(s, dict):
+            continue
+        t = str(s.get("type", "text"))
+        out.append({"title": str(s.get("title", ""))[:120], "type": t if t in ("text", "title", "description", "tags", "alt") else "text", "body": str(s.get("body", ""))[:9000]})
+    remaining = increment("etsy", ip)
+    return {"sections": out, "remaining": remaining}
 
 
 # ── AI Upscaler ───────────────────────────────────────────────────────────
