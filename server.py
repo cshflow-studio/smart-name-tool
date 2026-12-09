@@ -725,10 +725,10 @@ ETSY_COVER_CRITERIA = [
     "Отличаване от конкурентите: само ако са качени снимки на конкуренти, иначе напиши Не знам",
 ]
 
-_ES_SEC = "Return sections as objects with keys in this order: title (Bulgarian), type, body. "
+_ES_SEC = "Write the sections in the marker format described in OUTPUT FORMAT. Each section has a Bulgarian title and a type. "
 ETSY_MODES = {
     "listing": (["seo-and-keywords", "visuals-and-service", "pricing"],
-        _ES_SEC + """Return exactly these sections in this order and nothing else: the rest is written in a second step. 1) title "Какво виждам на снимката", type text: list every visible element (flower types, named colors, illustration style, animals, symbols, materials) in Bulgarian, each with the English search word in brackets; if no photo is attached say so and base this on the user's description. 2) title "Заглавие", type title: TWO English title variants, one per line, 70 to 120 characters each, following the title formula, with no subjective words. 3) title "Описание", type description: English, first 160 characters carry the main long-tail phrase, 6 to 8 blocks, plain text with blank lines between blocks. 4) title "Атрибути и параметри", type text: Bulgarian labels with English values. 5) title "Поводи и празници", type text: only real ones. 6) title "Alt текстове", type alt: 5 to 7 English lines of 80 to 125 characters, a different key phrase on each. 7) title "13 тага", type tags: exactly 13 English tags on one line separated by commas, each at most 20 characters, no repetition of the title phrase, at least 3 tags with visible elements. 8) Only when the shop is new (profile says no active listings or the user says the shop is not opened yet) add title "Реферален линк", type text: the referral link https://etsy.me/3OB1tPK with the 40 free listings sentence."""),
+        _ES_SEC + """Return exactly these sections in this order and nothing else: the rest is written in a second step. 1) title "Какво виждам на снимката", type text: list every visible element (flower types, named colors, illustration style, animals, symbols, materials) in Bulgarian, each with the English search word in brackets; if no photo is attached say so and base this on the user's description. 2) title "Заглавие", type title: TWO English title variants, one per line, 70 to 120 characters each, following the title formula, with no subjective words. 3) title "Alt текстове", type alt: EXACTLY 4 English lines of 80 to 125 characters each, a different key phrase and a different visible detail on each, no keyword stuffing. 4) title "Описание", type description: English, first 160 characters carry the main long-tail phrase, 6 to 8 blocks, plain text with blank lines between blocks. 5) title "13 тага", type tags: exactly 13 English tags on one line separated by commas, each at most 20 characters, no repetition of the title phrase, at least 3 tags with visible elements. 6) title "Атрибути и параметри", type text: Bulgarian labels with English values. 7) title "Поводи и празници", type text: only real ones. 8) Only when the shop is new (profile says no active listings or the user says the shop is not opened yet) add title "Реферален линк", type text: the referral link https://etsy.me/3OB1tPK with the 40 free listings sentence."""),
     "listing_more": (["visuals-and-service", "pricing", "promotions-and-retention"],
         _ES_SEC + """The previous_result holds the sections already written for this listing (title, description, tags, alt texts). Do not repeat them. Return exactly these sections in this order. 1) title "Видео кадри", type text: 4 to 6 shots in Bulgarian. 2) title "Цена и доставка", type text: Bulgarian, fair markup with shipping charged separately unless the product is a light digital or small high-margin one. 3) title "Промоция", type text: Bulgarian, one bundle, one favorites or abandoned cart idea. 4) title "Следващи стъпки", type text: Bulgarian, 1 to 3 actions, then one short mindset sentence."""),
     "refresh": (["seo-and-keywords", "visuals-and-service"],
@@ -765,7 +765,12 @@ LANGUAGE: all guidance is in Bulgarian. Everything the seller will publish on Et
 STYLE: plain text only. No markdown, no asterisks, no hashtags, no dashes used as bullets. Put each item on its own line. Write "по-" and "най-" with a hyphen in comparatives and superlatives. Avoid filler words such as "просто", "много", "наистина", "всъщност". Check spelling and punctuation.
 HONESTY: you have no live Etsy data and no internet. Never invent sales numbers, search volumes, fees you cannot support or dates you cannot compute. Say "Не знам" when something cannot be verified, and say what to check. Fees, thresholds and tax rules change: tell the user to verify current values.
 Follow the knowledge below. Follow the user's profile (product type, niche, region). Always apply the visual specificity rule when a photo is attached.
-OUTPUT: reply with JSON only, no text around it: {"sections":[{"title":"...","type":"text|title|description|tags|alt","body":"..."}]}. In body use \\n for line breaks.
+OUTPUT FORMAT: write plain text only, no JSON and no code block. Start every section with one marker line exactly like this: ===SECTION|type|Bulgarian title=== where type is one of text, title, description, tags, alt. Then write the body of the section on the following lines, with normal line breaks and blank lines. Quotation marks are allowed inside the body. Never write anything before the first marker or after the last section. Example:
+===SECTION|title|Заглавие===
+First English title here
+Second English title here
+===SECTION|tags|13 тага===
+tag one, tag two, tag three
 """
 
 
@@ -780,9 +785,25 @@ class EtsyStudioIn(BaseModel):
     orig_mode: str = ""
 
 
+def _es_markers(text: str):
+    """Чете секциите във формат ===SECTION|тип|заглавие=== (най-устойчивият формат)."""
+    out = []
+    parts = re.split(r"^[ \t]*={3}\s*SECTION\s*\|([^|\n=]*)\|([^\n]*?)\s*={3}[ \t]*$", text or "", flags=re.M)
+    # parts: [преди, тип1, заглавие1, тяло1, тип2, заглавие2, тяло2, ...]
+    for k in range(1, len(parts) - 2, 3):
+        t = parts[k].strip().lower()
+        body = parts[k + 2].strip()
+        if body:
+            out.append({"title": parts[k + 1].strip(), "type": t, "body": body})
+    return out
+
+
 def _es_json(text: str):
     """Чете секциите от отговора на модела, дори когато е в кодов блок или е отрязан."""
     text = (text or "").strip()
+    mk = _es_markers(text)
+    if mk:
+        return mk
     text = re.sub(r"^```(?:json)?\s*", "", text).strip()
     text = re.sub(r"```\s*$", "", text).strip()
     dec = json.JSONDecoder(strict=False)
